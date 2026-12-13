@@ -1,0 +1,35 @@
+name: NightWorld 1.5.0 for Windows
+on:
+  push:
+    branches: ['release/win-x64-v1.5.0']
+permissions:
+  contents: read
+jobs:
+  verify:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - name: Verify the previous public release for the binary update
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh release download v1.0.0 --repo "$GITHUB_REPOSITORY" -p NightWorld-Launcher.exe
+          echo '98f83360b4303ac223cbb0ec01aabd77cbdf3bb51b90f75df864aa90c251cc27  NightWorld-Launcher.exe' | sha256sum --check
+          python3 - <<'PY'
+          import hashlib,struct,pathlib,zlib
+          b=pathlib.Path("NightWorld-Launcher.exe").read_bytes()
+          i=b.index(bytes.fromhex("8b1202b96a612038727b930214d7a03213f5b9e6efae3318ee3b2dce24b36aae"))
+          p=struct.unpack_from("<Q",b,i-8)[0]
+          major,minor,n=struct.unpack_from("<III",b,p)
+          print("Bundle",major,minor,n)
+          assert major==6
+          p+=53+b[p+12]
+          for _ in range(n):
+              off,size,compressed,kind,length=struct.unpack_from("<QQQBB",b,p)
+              name=b[p+26:p+26+length].decode()
+              p+=26+length
+              if size>100000000 or name=="System.Private.CoreLib.dll":
+                  raw=b[off:off+(compressed or size)]
+                  dll=zlib.decompress(raw,-15) if compressed else raw
+                  print(name,len(dll),compressed,hashlib.sha256(dll).hexdigest())
+          PY
