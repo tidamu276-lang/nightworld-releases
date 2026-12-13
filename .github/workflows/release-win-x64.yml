@@ -3,33 +3,125 @@ on:
   push:
     branches: ['release/win-x64-v1.5.0']
 permissions:
-  contents: read
+  contents: write
+concurrency: nightworld-release-1-5-0
 jobs:
-  verify:
-    runs-on: ubuntu-latest
-    timeout-minutes: 10
+  publish:
+    runs-on: windows-2022
+    timeout-minutes: 18
     steps:
-      - name: Verify the previous public release for the binary update
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-dotnet@v4
+        with:
+          dotnet-version: '8.0.422'
+      - name: Verify the previous release and the update
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
-          gh release download v1.0.0 --repo "$GITHUB_REPOSITORY" -p NightWorld-Launcher.exe
-          echo '98f83360b4303ac223cbb0ec01aabd77cbdf3bb51b90f75df864aa90c251cc27  NightWorld-Launcher.exe' | sha256sum --check
-          python3 - <<'PY'
-          import hashlib,struct,pathlib,zlib
-          b=pathlib.Path("NightWorld-Launcher.exe").read_bytes()
-          i=b.index(bytes.fromhex("8b1202b96a612038727b930214d7a03213f5b9e6efae3318ee3b2dce24b36aae"))
-          p=struct.unpack_from("<Q",b,i-8)[0]
-          major,minor,n=struct.unpack_from("<III",b,p)
-          print("Bundle",major,minor,n)
-          assert major==6
-          p+=53+b[p+12]
-          for _ in range(n):
-              off,size,compressed,kind,length=struct.unpack_from("<QQQBB",b,p)
-              name=b[p+26:p+26+length].decode()
-              p+=26+length
-              if size>100000000 or name=="System.Private.CoreLib.dll":
-                  raw=b[off:off+(compressed or size)]
-                  dll=zlib.decompress(raw,-15) if compressed else raw
-                  print(name,len(dll),compressed,hashlib.sha256(dll).hexdigest())
-          PY
+          $ErrorActionPreference = 'Stop'
+          if ((Get-FileHash nightworld-1.5.0.delta).Hash -ne '667e78fa819443524d1ec5223a164aeb90e1be0ece0c889cae8bf8a1b5f2ff46') {throw 'Invalid patch'}
+          gh release download v1.0.0 --repo $env:GITHUB_REPOSITORY -p NightWorld-Launcher.exe --output baseline.exe
+          if ($LASTEXITCODE -ne 0 -or (Get-FileHash baseline.exe).Hash -ne '98f83360b4303ac223cbb0ec01aabd77cbdf3bb51b90f75df864aa90c251cc27') {throw 'Invalid baseline'}
+      - name: Restore the Windows binary from the verified components
+        run: |
+          $ErrorActionPreference = 'Stop'
+          '{"sdk":{"version":"8.0.422","rollForward":"disable"}}' | Set-Content global.json -Encoding ascii
+          '<Project Sdk="Microsoft.NET.Sdk"><PropertyGroup><TargetFramework>net8.0</TargetFramework><OutputType>Exe</OutputType><ImplicitUsings>enable</ImplicitUsings></PropertyGroup></Project>' | Set-Content pack.csproj -Encoding ascii
+          @'
+          using System.IO.Compression;
+          using System.Security.Cryptography;
+          using System.Runtime.InteropServices;
+          using System.Text;
+          var sdk = Path.GetFullPath(Path.Combine(RuntimeEnvironment.GetRuntimeDirectory(),"../../.."));
+          var original=File.ReadAllBytes("baseline.exe");
+          using var patch=ZipFile.OpenRead("nightworld-1.5.0.delta");
+          using var layout=new StreamReader(patch.GetEntry("layout.txt")!.Open());
+          using var output=File.Create("NightWorld-Launcher.exe");
+          string Hash(ReadOnlySpan<byte> b)=>Convert.ToHexString(SHA256.HashData(b)).ToLowerInvariant();
+          int restored=0;
+          while(layout.ReadLine() is string line) {
+              var p=line.Split(' ');
+              string kind=p[0],source=p[1],sha=p[4];
+              int offset=int.Parse(p[2]),length=int.Parse(p[3]);
+              using var data=new MemoryStream();
+              switch(kind) {
+                  case "data":
+                      using(var src=patch.GetEntry(source)!.Open()) src.CopyTo(data);
+                      break;
+                  case "host":
+                      using(var src=File.OpenRead(Path.Combine(sdk,source))) {
+                          src.Position=offset;
+                          var buf=new byte[length];
+                          src.ReadExactly(buf);
+                          data.Write(buf);
+                      }
+                      break;
+                  case "runtime":
+                      var raw=File.ReadAllBytes(Path.Combine(sdk,source));
+                      using(var deflate=new DeflateStream(data,CompressionLevel.SmallestSize,true)) deflate.Write(raw);
+                      break;
+                  case "payload":
+                      var marker=BitConverter.GetBytes(length).Concat(new byte[]{80,75,3,4}).ToArray();
+                      int pos=original.AsSpan().IndexOf(marker)+4;
+                      if(pos<4 || pos+length>original.Length) throw new Exception("Missing resource "+sha);
+                      data.Write(original,pos,length);
+                      restored++;
+                      break;
+                  default: throw new Exception("Invalid record");
+              }
+              if(data.Length!=length || Hash(data.GetBuffer().AsSpan(0,length))!=sha) throw new Exception("Incorrect component "+source);
+              data.WriteTo(output);
+          }
+          if(restored!=4 || output.Length!=295971332) throw new Exception("Invalid output length");
+          Console.WriteLine("Reconstructed all four resources and application components.");
+          '@ | Set-Content Program.cs -Encoding ascii
+          dotnet build pack.csproj -p:NuGetAudit=false
+          if ($LASTEXITCODE -ne 0) {throw 'Cannot prepare release'}
+          dotnet --fx-version 8.0.28 bin/Debug/net8.0/pack.dll
+          if ($LASTEXITCODE -ne 0) {throw 'Reconstruction failed'}
+          if ((Get-FileHash NightWorld-Launcher.exe).Hash -ne '03CF6AF9F6098268201ECE87DB53160EBEE79E1F89AA9A6367EBA8F01464D10F') {throw 'Invalid launcher'}
+          if ((Get-FileHash nightworld-update.json).Hash -ne 'B750481775543B1C442C5C48ECB3C34757D07F9D46A9C04A13D8037763DCE9B1') {throw 'Invalid signed manifest'}
+          Write-Host 'Both release files match the signed package.'
+      - name: Publish only the verified EXE and signed manifest on main
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $repo = $env:GITHUB_REPOSITORY
+          $head = gh api "repos/$repo/commits/main" --jq .sha
+          if ($head -ne '80c6f051bb0d4d30ac3fa93150a7faa13989d88c') {throw 'Unexpected main branch'}
+          $latest = gh api "repos/$repo/releases/latest" --jq .tag_name
+          if ($latest -ne 'v1.0.0') {throw 'Unexpected latest release'}
+          @'
+          Для Windows x64 скачайте **NightWorld-Launcher.exe** и запустите его. Если у вас уже есть версия 1.0.0, перезапустите лаунчер для автоматического обновления.
+          
+          ### Что изменилось
+          
+          - Обновили тёмный интерфейс, добавили плавные переходы, иконки и обложки.
+          - Исправили скругление углов окна.
+          - Добавили управление сборками, поиск модов через Modrinth и импорт .mrpack.
+          
+          Для интерфейса нужен Microsoft Edge WebView2 Runtime. Для Minecraft Java 1.21.11 нужна Java 21.
+          
+          Файл `nightworld-update.json` используется для автоматического обновления. Вручную его скачивать не нужно.
+          '@ | Set-Content notes.md -Encoding utf8
+          gh release create v1.5.0 NightWorld-Launcher.exe nightworld-update.json --repo $repo --target $head --title 'NightWorld Launcher 1.5.0' --notes-file notes.md --draft
+          if ($LASTEXITCODE -ne 0) {throw 'Could not upload draft'}
+          $id = gh api "repos/$repo/releases" --jq '.[] | select(.tag_name == "v1.5.0") | .id'
+          if (!$id) {throw 'Missing draft'}
+          $draft = gh api "repos/$repo/releases/$id" | ConvertFrom-Json
+          if (!$draft.draft -or $draft.assets.Count -ne 2 -or $draft.tag_name -ne 'v1.5.0') {throw 'Unexpected draft'}
+          foreach ($name in @('NightWorld-Launcher.exe','nightworld-update.json')) {
+            $asset = $draft.assets | Where-Object name -eq $name
+            if ($asset.state -ne 'uploaded' -or $asset.digest -ne ('sha256:' + (Get-FileHash $name).Hash) -or $asset.size -ne (Get-Item $name).Length) {throw "Invalid upload $name"}
+            Write-Host $asset.name $asset.digest
+          }
+          gh release edit v1.5.0 --repo $repo --draft=false --latest
+          if ($LASTEXITCODE -ne 0) {throw 'Could not publish'}
+          $live = gh api "repos/$repo/releases/latest" | ConvertFrom-Json
+          if ($live.tag_name -ne 'v1.5.0' -or $live.draft -or $live.prerelease) {throw 'Check the release'}
+          Write-Host $live.html_url
+          $tip = gh api "repos/$repo/git/ref/heads/release/win-x64-v1.5.0" --jq .object.sha
+          if ($tip -eq $env:GITHUB_SHA) {gh api -X DELETE "repos/$repo/git/refs/heads/release/win-x64-v1.5.0"}
